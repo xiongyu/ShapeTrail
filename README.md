@@ -6,8 +6,28 @@ A standalone C++20 image-sequence analysis library. The caller supplies BGR
 images, source timestamps, and optional pixel-exclusion masks. The library
 returns observed positions, bounding boxes, tracking state, and diagnostics.
 It contains no capture pipeline, UI, cursor control, input injection, networking,
-or application-specific integration. Only the algorithm, build configuration,
-and algorithm tests are included.
+or application-specific integration. Repository code is limited to the
+algorithm, build configuration, and algorithm tests.
+
+## Visual example
+
+![Recorded ShapeTrail tracking: a cat silhouette fades into rotating texture and moves across a kitchen background](docs/media/shapetrail-demo.gif)
+
+Recorded from a separate local Qt visualizer using a generated photographic
+background and a cat silhouette. After a brief visible cue, the silhouette
+blends into the background texture, rotates, and moves across the full canvas.
+The resulting motion-defined form is easier to distinguish while moving.
+
+Green markers indicate observed points inside the true silhouette; red markers
+indicate points outside it. The counters show inside, outside, and missing
+observations from left to right. Ground truth is used only to score results,
+never as tracker input. Tracking errors and missing observations remain visible.
+
+The GIF preserves recorded playback timing at 10 FPS, with a one-second final
+hold; the on-screen clock shows source-sequence time. This is a visual example,
+not a performance or accuracy benchmark. Only this recording is included here;
+the visualizer source, executables, source images, and recording tools are not
+part of this repository. Qt is not a library dependency.
 
 ## Algorithm scope
 
