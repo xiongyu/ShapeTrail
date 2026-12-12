@@ -19,6 +19,16 @@ int main(){
     check(first.observed() && cv::norm(*first.point-cv::Point2f(center))<2,"original-image coordinates");
     check(first.box && roi.contains(first.box->tl()) && roi.contains(first.box->br()-cv::Point(1,1)),"bounds remain in ROI");
     check(cv::norm(frame,original,cv::NORM_INF)==0,"input image must not change");
+    const cv::Mat flash(frame.size(),frame.type(),cv::Scalar::all(255));
+    const auto pause=tracker.process(flash,.03);
+    check(pause.recovering && !pause.point && !pause.box,"a single flash breaks continuity");
+    check(!tracker.process(frame,.06).observed(),"first return must not publish a point");
+    check(!tracker.process(frame,.06).observed(),"duplicate source time cannot confirm recovery");
+    check(tracker.process(frame,.10).observed(),"independent measurements recover the original entity");
+    const cv::Mat allUnknown(tracker.processingSize(),CV_8U,cv::Scalar(1));
+    const auto masked=tracker.process(frame,.14,{allUnknown,allUnknown,allUnknown});
+    check(masked.recovering && !masked.observed() && !masked.point && !masked.box,"fully unknown regions break continuity");
+    check(!tracker.process(frame,.18).observed() && tracker.process(frame,.22).observed(),"full masks require independent recovery");
     shapetrail::Tracker separate(roi);shapetrail::FrameMasks masks;
     masks.initialization=cv::Mat(tracker.processingSize(),CV_8U,cv::Scalar(1));
     check(!separate.process(frame,0,masks).observed(),"caller mask excludes initialization");

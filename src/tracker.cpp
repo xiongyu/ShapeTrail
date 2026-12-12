@@ -69,6 +69,12 @@ struct Tracker::Impl {
     GateEvidence gate;
     std::unique_ptr<detail::CircleBackground> circle;
     std::unique_ptr<detail::ShapePhaseBackground> generic;
+    std::unique_ptr<detail::ShapePhaseBackground> squarePhase;
+    bool interrupted=false;
+    bool measuredTrack=false;
+    double previousMean=0,previousContrast=0;
+    enum class Evidence { White, Contour, Motion };
+    Evidence pendingEvidence=Evidence::White;
     std::unique_ptr<detail::WhiteShape> whiteGeometry;
     bool backgroundObserved=false;
     struct BackgroundSeed {Point point,velocity;double at;};
@@ -87,6 +93,9 @@ struct Tracker::Impl {
         lastWhiteTime.reset();lastWhiteMask.release();missingSince.reset();misses=0;recovering=model;recoveryCandidate.reset();recoveryTime.reset();
         flow=::cv::DISOpticalFlow::create(::cv::DISOpticalFlow::PRESET_MEDIUM);
         if(generic)generic->clearHistory();
+        if(squarePhase)squarePhase->clearHistory();
+        measuredTrack=false;
+        previousContrast=0;
     }
     bool reachable(Point point,double time){
         bool passed=std::isfinite(point.x)&&std::isfinite(point.y)&&std::isfinite(time)&&time>=0;
@@ -238,15 +247,31 @@ struct Tracker::Impl {
         if(trusted){gate.trustedAnchorPoint=trusted->second;gate.trustedAnchorAt=trusted->first;gate.trustedAnchorAge=time-trusted->first;}
         TrackingResult result;result.gate=gate;::cv::Scalar mean,sd;::cv::meanStdDev(gray,mean,sd);::cv::Mat saturation;::cv::extractChannel(hsv,saturation,1);
         const bool washed=double(::cv::countNonZero(saturation<45))/saturation.total()>.85 && mean[0]>180;
-        if(washed || sd[0]<=15 || mean[0]<=25){clearCandidate();recoveryCandidate.reset();recoveryTime.reset();result.state=model?"OCCLUDED":"SEARCHING";result.reason="Image is temporarily unobservable; retaining target identity";result.transparent=transparent;result.recovering=recovering;return result;}
+        const bool fading=model && previousContrast>0 && std::abs(mean[0]-previousMean)>32
+            && sd[0]<previousContrast*.8;
+        const auto excluded=[](const ::cv::Mat& m){return m.at<uchar>(0,0) && std::size_t(::cv::countNonZero(m))==m.total();};
+        const bool fullyMasked=excluded(ignore) && excluded(whiteIgnore) && excluded(transient);
+        if(washed || fading || fullyMasked || sd[0]<=15 || mean[0]<=25){
+            // 单帧闪白也会打断光流。保留模板与可信锚，撤销中断前的所有待确认点。
+            clearCandidate();recoveryCandidate.reset();recoveryTime.reset();
+            if(model){
+                interrupted=true;recovering=true;previous.release();previousMask.release();
+                particles.clear();weights.clear();missingSince.reset();misses=0;
+            }
+            result.state=model?"OCCLUDED":"SEARCHING";result.reason="Image is temporarily unobservable; retaining target identity";
+            result.transparent=transparent;result.recovering=recovering;return result;
+        }
+        previousMean=mean[0];previousContrast=sd[0];
         const auto predicted=predict(time);
-        auto whiteFound=transparent?std::optional<White>{}:white(whiteMask,whiteIgnore,predicted);
+        // 白形接连中断时，上一次刚重建的速度不能把身份搜索推离最后的实测白形。
+        const auto whitePrior=recovering && lastWhiteTime && lastWhiteTime==lastObserved?center:predicted;
+        auto whiteFound=transparent?std::optional<White>{}:white(whiteMask,whiteIgnore,whitePrior);
         std::optional<detail::WhiteObservation> fittedWhite;bool shapeAmbiguity=false;
-        if(whiteGeometry && predicted){
+        if(whiteGeometry && whitePrior){
             // Keep the geometry of a valid complete contour even when an exclusion mask overlaps it.
             const bool different=whiteFound && !circle && !whiteGeometry->agrees(whiteFound->shape,whiteFound->point);
             if(!whiteFound || different){
-                auto assessment=whiteGeometry->observe(whiteMask,whiteIgnore,*predicted,radius,lastAngle,check);
+                auto assessment=whiteGeometry->observe(whiteMask,whiteIgnore,*whitePrior,radius,lastAngle,check);
                 fittedWhite=std::move(assessment.observation);shapeAmbiguity=assessment.ambiguous;
                 if(fittedWhite)whiteFound=White{fittedWhite->point,fittedWhite->footprint};else if(different)whiteFound.reset();
             }
@@ -262,16 +287,52 @@ struct Tracker::Impl {
         ::cv::Mat shortSignal=::cv::Mat::zeros(size,CV_32F),longSignal=shortSignal.clone();longVisible=::cv::Mat::zeros(size,CV_8U);
         std::optional<detail::CircleObservation> circleFound;
         bool phaseObserved=false;
-        const bool backgroundMode=!whiteFound && !interfered && circle && circle->recurring();
+        auto* measured=generic?generic.get():squarePhase.get();
+        detail::ShapePhaseBackground::Match match;
+        if(!whiteFound && !recovering && measuredTrack && trusted && time-trusted->first>.35){
+            // 上一帧的远距候选已通过图像和位移检查。跨入恢复态时只算一次，
+            // 仍须由本帧独立确认。闪白、缺帧或其他来源的候选不能带入。
+            if(candidate && previousTime && candidateTime==previousTime &&
+                    (candidateSource=="generic-background" || candidateSource=="circle")){
+                recoveryCandidate=candidate;recoveryTime=candidateTime;pendingEvidence=Evidence::Contour;
+            }
+            clearCandidate();recovering=true;
+        }
+        if(interrupted && measured && !whiteFound && !interfered && trusted && predicted){
+            match=measured->matchMeasured(gray,transient|ignore,time,radius,*predicted,trusted->second,time-trusted->first,check);
+        }
+        const bool repeatMode=match.ambiguous || match.observation.has_value();
+        const bool backgroundMode=!repeatMode && !whiteFound && !interfered && circle && circle->recurring();
         const bool squareMode=backgroundMode && circle->square();
-        if(backgroundMode)circleFound=circle->observe(gray,transient,radius,backgroundObserved);
-        if(circleFound){result.strength=circleFound->support;if(confirm(circleFound->point,time,dt,"circle")){observed=circleFound->point;result.confidence=std::min(.94,circleFound->support);result.state="TRACKING";result.reason=squareMode?"Square background-refraction observation":"Circular background-refraction observation";}
+        if(backgroundMode)circleFound=circle->observe(gray,transient|ignore,radius,backgroundObserved);
+        if(repeatMode){
+            result.state="LOST";
+            result.reason="Competing contours against measured backgrounds";
+            if(const auto& proposal=match.observation){
+                result.strength=proposal->support;gate.candidateReason="measured-background";
+                historyCandidate=proposal->point;candidateFootprint=measured->entityFootprint(proposal->point,proposal->angle,size);
+                if(confirm(proposal->point,time,dt,squarePhase?"circle":"generic-background")){
+                    observed=proposal->point;observedAngle=proposal->angle;
+                    if(squarePhase)circleFound=detail::CircleObservation{proposal->point,proposal->support};
+                    else phaseObserved=true;
+                    result.confidence=std::min(.94,proposal->support);result.state="TRACKING";
+                    result.reason="Contour observed against a measured recurring background";
+                }
+            }else clearCandidate();
+        }else if(circleFound){result.strength=circleFound->support;if(confirm(circleFound->point,time,dt,"circle")){observed=circleFound->point;result.confidence=std::min(.94,circleFound->support);result.state="TRACKING";result.reason=squareMode?"Square background-refraction observation":"Circular background-refraction observation";}
             if(!observed)result.state=lastObserved && time-*lastObserved<.35?"PREDICTED":"LOST";
         }else if(squareMode && backgroundObserved){
             // Use motion until background handoff; afterward, weak motion peaks cannot replace that model.
             clearCandidate();result.state="LOST";result.reason="Square-background contour is not established";
-        }else if(generic && !whiteFound && !dominantWhiteInterference && !previous.empty()){
-            const auto phase=generic->observe(gray,transient,time,check);
+        }else if(interrupted && measured && interfered){
+            clearCandidate();
+        }else if(generic && measuredTrack && match.matched && !recovering){
+            // 连续跟踪时同相原图已匹配，缺乏实体支持便等待。恢复时允许独立背景对再核验。
+            clearCandidate();result.state="LOST";result.reason="Measured background does not support a contour";
+        }else if(generic && !whiteFound && !dominantWhiteInterference && (interrupted || !previous.empty())){
+            std::optional<detail::PhaseReach> reach;
+            if(measuredTrack && trusted)reach=detail::PhaseReach{trusted->second,radius,time-trusted->first};
+            const auto phase=generic->observe(gray,transient,time,check,reach);
             if(phase && !interfered){
                 result.backgroundError=phase->noise;
                 const auto proposal=generic->fit(*phase,ignore,radius,*predict(time),trusted->second,time-trusted->first,check);
@@ -279,13 +340,17 @@ struct Tracker::Impl {
                     historyCandidate=proposal->point;candidateFootprint=generic->entityFootprint(proposal->point,proposal->angle,size);
                     if(confirm(proposal->point,time,dt,"generic-background")){observed=proposal->point;observedAngle=proposal->angle;phaseObserved=true;result.confidence=std::min(.94,proposal->support);result.state="TRACKING";result.reason="Irregular contour observed against a recurring background";}}
                 if(!observed){result.state="LOST";result.reason="Recurring background available; contour support is insufficient or unconfirmed";}
-            }else if(!phase){
+            }else if(!phase && !previous.empty() && !match.matched){
                 const auto current=shortResidual(gray,transient,true);check();result.backgroundError=current.noise;
                 observed=track(current.signal,longSignal,ignore,dt,time,result.confidence,result.strength,true,interfered,&historyCandidate);
                 if(!interfered){result.state=observed?"TRACKING":"LOST";result.reason=observed?"Positive-motion observation of an irregular shape":"No confirmed irregular-shape observation";}
                 if(observed){shapeMask=::cv::Mat::zeros(size,CV_8U);::cv::circle(shapeMask,rounded(*observed),int(radius*1.35),255,::cv::FILLED);}
+            }else if(!interfered){
+                clearCandidate();result.state="LOST";result.reason="No reliable background to confirm the contour";
             }
-        }else if(!previous.empty()){
+        }else if(interrupted && squarePhase && !whiteFound && (backgroundObserved || match.matched)){
+            clearCandidate();result.state="LOST";result.reason="Waiting for an observed square contour";
+        }else if(!previous.empty() && !(measured && interrupted && whiteFound)){
             check();const auto residual=shortResidual(gray,transient);check();shortSignal=residual.signal;result.backgroundError=residual.noise;
             auto alignIgnore=previousMask.clone();const auto prediction=predict(*previousTime);if(prediction)::cv::circle(alignIgnore,rounded(*prediction),int(radius*1.9),255,::cv::FILLED);
             const auto affine=align(previous,gray,alignIgnore,ignore);check();
@@ -303,11 +368,37 @@ struct Tracker::Impl {
         }
         if(observed && !reachable(*observed,time)){observed.reset();shapeMask.release();}
         if(hardRejected || depleted){result.state="LOST";result.confidence=0;}
-        if(recovering){const bool confirmed=observed && reachable(*observed,time) && recoveryCandidate && time-*recoveryTime>0 && time-*recoveryTime<=1 && length(*observed-*recoveryCandidate)<=std::max(radius*1.5,20.);
-            recoveryCandidate=observed;if(observed)recoveryTime=time;else recoveryTime.reset();
-            if(confirmed){recovering=false;result.reason="Consecutive observations confirmed recovery";}else{result.state="RECOVERING";result.confidence=0;}}
+        std::optional<Point> recoveredVelocity;
+        if(recovering){
+            const auto evidence=whiteFound?Evidence::White:(circleFound || phaseObserved)?Evidence::Contour:Evidence::Motion;
+            const double interval=recoveryTime?time-*recoveryTime:0;
+            const double limit=std::min(std::max(radius*1.5,20.),radius*.6+size.width*.3*interval);
+            // 恢复时运动峰必须靠近真实粒子。保留可能占用的历史遮罩，但不让远端尾部投票。
+            if(observed && evidence==Evidence::Motion && (!gate.motionNearestParticleDistance
+                    || *gate.motionNearestParticleDistance>detail::MotionSampleSupport::sigma)){
+                observed.reset();
+                gate.candidateReason="motion-recovery-unsupported";
+                result.reason="Motion peak lacks close sample support for recovery";
+            }
+            const bool confirmed=observed && recoveryCandidate && interval>0 && interval<=.25
+                && pendingEvidence==evidence && length(*observed-*recoveryCandidate)<=limit;
+            if(confirmed){
+                // 用中断后的两次观测重建速度，不对不可见的时间段做位置差分。
+                const auto movement=(*observed-*recoveryCandidate)*float(1./std::max(.01,interval));
+                recoveredVelocity=movement*std::min(1.f,float(size.width*.3)/std::max(length(movement),1.e-6f));
+                recovering=false;recoveryTime.reset();recoveryCandidate.reset();
+                result.reason="Consecutive observations confirmed recovery";
+            }else{
+                recoveryCandidate=observed;pendingEvidence=evidence;
+                if(observed){recoveryTime=time;result.reason="Awaiting an independent recovery observation";}
+                else recoveryTime.reset();
+                result.state="RECOVERING";result.confidence=0;
+            }
+        }
         if(observed && !recovering && reachable(*observed,time)){
-            if(center && lastObserved){const auto movement=(*observed-*center)*float(1./std::max(.01,time-*lastObserved));velocity=velocity*.65f+Point(std::clamp(movement.x,-250.f,250.f),std::clamp(movement.y,-250.f,250.f))*.35f;}
+            if(match.observation)measuredTrack=true;
+            if(recoveredVelocity)velocity=*recoveredVelocity;
+            else if(center && lastObserved){const auto movement=(*observed-*center)*float(1./std::max(.01,time-*lastObserved));velocity=velocity*.65f+Point(std::clamp(movement.x,-250.f,250.f),std::clamp(movement.y,-250.f,250.f))*.35f;}
             const bool first=!model;center=observed;lastObserved=time;trusted=std::make_pair(time,*observed);trajectory.emplace_back(time,*observed);
             while(trajectory.size()>64 || (trajectory.size()>1 && time-trajectory.front().first>1))trajectory.pop_front();
             if(observedAngle)lastAngle=*observedAngle;
@@ -315,25 +406,41 @@ struct Tracker::Impl {
                 const auto pattern=fittedWhite?whiteGeometry->model():whiteTemplate(shapeMask,*observed);lastAngle=fittedWhite?fittedWhite->angle:0;
                 if(centerLock){
                     if(first && detail::CircleBackground::isDisk(shapeMask))circle=std::make_unique<detail::CircleBackground>();
-                    else if(first && detail::CircleBackground::isSquare(shapeMask))circle=std::make_unique<detail::CircleBackground>(true);
+                    else if(first && detail::CircleBackground::isSquare(shapeMask)){
+                        circle=std::make_unique<detail::CircleBackground>(true);
+                        squarePhase=std::make_unique<detail::ShapePhaseBackground>();
+                        squarePhase->setTemplate(pattern);
+                    }
                     else if(first)generic=std::make_unique<detail::ShapePhaseBackground>();
                     // Partial white fragments locate the target but cannot overwrite its complete template.
                     if(generic && !fittedWhite)generic->learnWhite(pattern,shapeMask,whiteIgnore);
-                    if(circle){if(circle->square())backgroundSeed=BackgroundSeed{*center,velocity,time};circle->remember(gray,transient,shapeMask,time);}}
+                    if(circle){if(circle->square())backgroundSeed=BackgroundSeed{*center,velocity,time};circle->remember(gray,transient|ignore,shapeMask,time);}}
                 if(!whiteGeometry)whiteGeometry=std::make_unique<detail::WhiteShape>(pattern);
                 transparent=false;}
             else if(circleFound){
                 // Different observation centers may be biased; a handoff must not interpret that as velocity.
-                if(!backgroundObserved && backgroundSeed){const auto movement=(*observed-backgroundSeed->point)*float(1./std::max(.01,time-backgroundSeed->at));
+                if(!backgroundObserved && backgroundSeed && !recoveredVelocity){const auto movement=(*observed-backgroundSeed->point)*float(1./std::max(.01,time-backgroundSeed->at));
                     velocity=backgroundSeed->velocity*.65f+Point(std::clamp(movement.x,-250.f,250.f),std::clamp(movement.y,-250.f,250.f))*.35f;}
                 backgroundObserved=true;particles.clear();weights.clear();}
             else if(phaseObserved){particles.clear();weights.clear();}
         }
         ::cv::Mat bright;::cv::inRange(hsv,::cv::Scalar(0,0,220),::cv::Scalar(179,45,255),bright);::cv::Mat historyMask=transient|detail::dilate(bright,9);
         for(const auto location:{predict(time),recovering?observed:std::optional<Point>{}})if(location)::cv::circle(historyMask,rounded(*location),int(radius*1.65),255,::cv::FILLED);
-        if(generic && historyCandidate)detail::excludeHistoryCandidate(historyMask,*historyCandidate,radius,candidateFootprint);
+        if(historyCandidate)detail::excludeHistoryCandidate(historyMask,*historyCandidate,radius,candidateFootprint);
         history.push_back({time,pose,gray.clone(),historyMask});while(history.size()>180 || (!history.empty() && time-history.front().at>12))history.pop_front();
         if(generic)generic->remember(gray,historyMask,time);
+        if(measured && trusted){
+            const double age=time-trusted->first;
+            if(whiteFound || (age==0 && !recovering && (circleFound || phaseObserved))){
+                measured->rememberMeasured(gray,historyMask|ignore,time);
+            }else if(age>=0 && age<=.35){
+                // 短暂漏测时只保留可信位置最大可能扫过范围以外的背景。
+                ::cv::Mat blocked=historyMask|ignore;
+                const double margin=radius*2.35+age*size.width*.3;
+                ::cv::circle(blocked,rounded(trusted->second),int(std::ceil(margin)),255,::cv::FILLED);
+                measured->rememberMeasured(gray,blocked,time);
+            }
+        }
         previous=gray;previousMask=transient;previousTime=time;
         // White coverage hides background; exclude fading edges from positive residual evidence.
         if(generic && whiteFound)previousMask=transient|detail::dilate(whiteFound->shape,9);

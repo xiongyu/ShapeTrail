@@ -140,6 +140,20 @@ Possible states are `SEARCHING`, `LOCKED`, `TRACKING`, `PREDICTED`, `LOST`,
 not a new measurement. Confidence, support, residual error, and gate evidence
 are diagnostics, not decisions about an external workflow.
 
+An unobservable image breaks motion continuity even when its timestamp is
+close to the last frame. A locked tracker retains the template and trusted
+position, drops pending candidates, and reports no position or box. Recovery
+requires two consistent measurements of the same kind at distinct source
+times within 250 ms. A second interruption clears the first measurement.
+Marking every pixel as unknown in all three masks also breaks continuity.
+The tracker rebuilds velocity using only the two observations after the break.
+
+After an interruption the tracker can compare an observed contour with
+individual, previously measured views of a recurring texture. It excludes
+masked areas and uncertain prior occupancy. A strong competing explanation
+prevents publication. When no comparable view exists, the regular contour
+and motion paths still use the same recovery and displacement checks.
+
 An instance is stateful and must not be called concurrently. Use independent
 instances for independent sequences. The library creates no threads and does
 not change OpenCV's thread count or global random seed. Particle sampling uses

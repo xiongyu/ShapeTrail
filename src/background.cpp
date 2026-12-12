@@ -11,8 +11,11 @@
 
 namespace shapetrail::detail {
 float median(const ::cv::Mat& values,const ::cv::Mat& mask){
+    CV_Assert(values.type()==CV_32F || values.type()==CV_8U);
+    CV_Assert(mask.empty() || (mask.type()==CV_8U && mask.size()==values.size()));
     std::vector<float> samples; samples.reserve(values.total());
-    for(int y=0;y<values.rows;++y)for(int x=0;x<values.cols;++x)if(mask.empty() || mask.at<uchar>(y,x))samples.push_back(values.at<float>(y,x));
+    for(int y=0;y<values.rows;++y)for(int x=0;x<values.cols;++x)if(mask.empty() || mask.at<uchar>(y,x))
+        samples.push_back(values.type()==CV_8U?float(values.at<uchar>(y,x)):values.at<float>(y,x));
     if(samples.empty())return 255;
     const auto middle=samples.begin()+samples.size()/2;std::nth_element(samples.begin(),middle,samples.end());
     return samples.size()%2 ? *middle : (*middle+*std::max_element(samples.begin(),middle))*.5f;
@@ -36,6 +39,19 @@ namespace {
     ::cv::Scalar mean,sd;::cv::meanStdDev(key,mean,sd);return (key-mean[0])/std::max(1.,sd[0]);
 }
 double distance(const ::cv::Mat& a,const ::cv::Mat& b){::cv::Mat difference;::cv::absdiff(a,b,difference);::cv::min(difference,1,difference);return ::cv::mean(difference)[0];}
+
+// 容量用尽时移除最密集三帧中的中间帧，保留真实时间跨度和两端的原图。
+template<class T> void limitHistory(std::deque<T>& items){
+    while(items.size()>96){
+        size_t remove=1;
+        double span=std::numeric_limits<double>::infinity();
+        for(size_t i=1;i+1<items.size();++i){
+            const double gap=items[i+1].at-items[i-1].at;
+            if(gap<span){span=gap;remove=i;}
+        }
+        items.erase(items.begin()+remove);
+    }
+}
 
 bool completeOuterBoundary(const ::cv::Mat& shape,const ::cv::Mat& ignored){
     std::vector<std::vector<::cv::Point>> contours;
@@ -67,7 +83,7 @@ bool entitiesOverlap(const ::cv::Mat& first,::cv::Point firstCenter,const ::cv::
 }
 
 void refineRefraction(const ::cv::Mat& gray,const ::cv::Mat& expected,PhaseResidual& result,
-        const std::function<void()>& check){
+        const std::function<void()>& check,bool local=false){
     // Inpainting is used only for registration. Support uses measured grayscale and known neighborhoods.
     ::cv::erode(result.visible,result.refinedVisible,::cv::Mat::ones(3,3,CV_8U),{-1,-1},1,::cv::BORDER_CONSTANT,0);
     result.refinedSignal=::cv::Mat::zeros(gray.size(),CV_32F);
@@ -75,8 +91,9 @@ void refineRefraction(const ::cv::Mat& gray,const ::cv::Mat& expected,PhaseResid
     if(!::cv::countNonZero(result.refinedVisible))return;
     check();const auto source=registrationImage(gray,result.visible);check();const auto target=registrationImage(expected,result.visible);check();
     ::cv::Mat forward,backward;
-    ::cv::DISOpticalFlow::create(::cv::DISOpticalFlow::PRESET_MEDIUM)->calc(source,target,forward);check();
-    ::cv::DISOpticalFlow::create(::cv::DISOpticalFlow::PRESET_MEDIUM)->calc(target,source,backward);check();
+    const int preset=local?::cv::DISOpticalFlow::PRESET_FAST : ::cv::DISOpticalFlow::PRESET_MEDIUM;
+    ::cv::DISOpticalFlow::create(preset)->calc(source,target,forward);check();
+    ::cv::DISOpticalFlow::create(preset)->calc(target,source,backward);check();
     ::cv::Mat qx(gray.size(),CV_32F),qy(gray.size(),CV_32F),rx(gray.size(),CV_32F),ry(gray.size(),CV_32F);
     for(int y=0;y<gray.rows;++y)for(int x=0;x<gray.cols;++x){const auto f=forward.at<::cv::Point2f>(y,x);qx.at<float>(y,x)=x+f.x;qy.at<float>(y,x)=y+f.y;}
     ::cv::Mat back;::cv::remap(backward,back,qx,qy,::cv::INTER_LINEAR,::cv::BORDER_CONSTANT);
@@ -101,6 +118,31 @@ void refineRefraction(const ::cv::Mat& gray,const ::cv::Mat& expected,PhaseResid
             ?std::max(0.f,original-std::max(0.f,warped.at<float>(y,x)-value-limit)):original;
     }
     check();
+}
+
+// 旋转模板在半尺寸画布上，原图须覆盖两侧半径、峰值邻格和双向光流的边界。
+void refineReachable(const ::cv::Mat& gray,const ::cv::Mat& expected,PhaseResidual& result,
+                     const PhaseReach& reach,int templateSide,const std::function<void()>& check){
+    const double distance=reach.radius*.6+gray.cols*.3*std::max(0.,reach.age);
+    const ::cv::Rect bounds({},gray.size());
+    if(!std::isfinite(distance) || distance>=std::max(gray.cols,gray.rows)){
+        refineRefraction(gray,expected,result,check);return;
+    }
+    const int extent=int(std::ceil(distance))+templateSide+28;
+    const ::cv::Point anchor(int(std::nearbyint(reach.anchor.x)),int(std::nearbyint(reach.anchor.y)));
+    const auto roi=::cv::Rect(anchor-::cv::Point(extent,extent),::cv::Size(2*extent+1,2*extent+1))&bounds;
+    if(roi.empty() || roi.area()>.8*gray.total()){
+        refineRefraction(gray,expected,result,check);return;
+    }
+    PhaseResidual part{result.signal(roi),result.visible(roi),result.noise};
+    refineRefraction(gray(roi),expected(roi),part,check,true);
+    // 恢复到原画布后再缩放。奇数宽高、边缘裁切不改变候选的坐标或有效面积。
+    const auto restore=[&](const ::cv::Mat& source,::cv::Mat& dest){
+        dest=::cv::Mat::zeros(gray.size(),source.type());source.copyTo(dest(roi));
+    };
+    restore(part.refinedVisible,result.refinedVisible);
+    restore(part.refinedSignal,result.refinedSignal);
+    restore(part.warpKnown,result.warpKnown);
 }
 }
 bool CircleBackground::isDisk(const ::cv::Mat& shape){
@@ -236,19 +278,93 @@ std::optional<CircleObservation> CircleBackground::componentImpl(const ::cv::Mat
     return winner.value;
 }
 
-void ShapePhaseBackground::clearHistory(){references_.clear();pairs_.clear();}
+void ShapePhaseBackground::clearHistory(){references_.clear();pairs_.clear();samples_.clear();}
+
+double ShapePhaseBackground::Sample::difference(const ::cv::Mat& current,const ::cv::Mat& usable)const{
+    int common=0,changed=0;
+    for(int y=0;y<current.rows;++y){
+        const auto *a=thumbnail.ptr<uchar>(y),*b=current.ptr<uchar>(y),*ma=known.ptr<uchar>(y),*mb=usable.ptr<uchar>(y);
+        for(int x=0;x<current.cols;++x)if(ma[x] && mb[x]){
+            ++common;changed+=std::abs(a[x]-b[x])>5;
+        }
+    }
+    return common<.4*current.total()?1.:double(changed)/common;
+}
+
+// 实测背景与插值参考分开保存。遮罩里的像素不参与后续前景计分。
+void ShapePhaseBackground::rememberMeasured(const ::cv::Mat& gray,const ::cv::Mat& blocked,double time){
+    while(!samples_.empty() && time-samples_.front().at>12)samples_.pop_front();
+    const ::cv::Mat valid=blocked==0;
+    if(::cv::countNonZero(valid)<.5*gray.total())return;
+    const auto thumbnail=stride(gray,12),known=stride(valid,12);
+    // 同相原图保留互补的已知区域，新近重复帧不能顶掉唯一合格的旧参考。
+    auto replace=samples_.end();
+    int copies=0,leastCoverage=std::numeric_limits<int>::max();
+    const int coverage=::cv::countNonZero(known);
+    for(auto it=samples_.begin();it!=samples_.end();++it){
+        if(it->difference(thumbnail,known)>.035)continue;
+        const int previous=::cv::countNonZero(it->known);
+        if(time-it->at<=.9){
+            if(previous>=coverage)return;
+            replace=it;copies=2;break;
+        }
+        ++copies;
+        if(previous<leastCoverage){leastCoverage=previous;replace=it;}
+    }
+    if(copies>=2){
+        if(leastCoverage!=std::numeric_limits<int>::max() && coverage<leastCoverage && time-replace->at<6)return;
+        samples_.erase(replace);
+    }
+    samples_.push_back({time,gray.clone(),valid,thumbnail,known});
+    limitHistory(samples_);
+}
+
+ShapePhaseBackground::Match ShapePhaseBackground::matchMeasured(const ::cv::Mat& gray,const ::cv::Mat& ignored,
+        double time,double radius,::cv::Point2f prediction,::cv::Point2f anchor,double age,
+        const std::function<void()>& check)const{
+    if(kernels_.empty() || samples_.empty())return {};
+    const auto thumbnail=stride(gray,12);
+    const ::cv::Mat known=stride(ignored,12)==0;
+    struct Ranked {const Sample* sample;double error;};
+    std::vector<Ranked> ranked;
+    for(const auto& ref:samples_){
+        if(time-ref.at<=.9 || time-ref.at>12)continue;
+        const double error=ref.difference(thumbnail,known);
+        if(error<.16)ranked.push_back({&ref,error});
+    }
+    std::stable_sort(ranked.begin(),ranked.end(),[](auto a,auto b){return a.error<b.error;});
+    Match result;
+    std::vector<PhaseObservation> proposals;
+    for(size_t i=0;i<std::min<size_t>(4,ranked.size());++i){
+        check();
+        const auto& ref=*ranked[i].sample;
+        const ::cv::Mat valid=(ignored==0)&ref.valid;
+        const int count=::cv::countNonZero(valid);
+        if(count<.4*gray.total())continue;
+        ::cv::Mat difference;::cv::absdiff(ref.gray,gray,difference);
+        if(::cv::countNonZero((difference>5)&valid)>.13*count)continue;
+        result.matched=true;
+        // 直接比较同相原图，每张独立核验，不拼接不同参考的残片。
+        const auto noise=median(stride(difference,8),stride(valid,8));
+        ::cv::Mat signal;difference.convertTo(signal,CV_32F);
+        ::cv::max(signal-2.2*noise-2,0,signal);signal.setTo(0,valid==0);
+        bool ambiguous=false;
+        auto candidate=fitSignal(signal,valid,ignored,radius,prediction,anchor,age,ambiguous,check,true);
+        if(ambiguous){result.ambiguous=true;return result;}
+        if(candidate)proposals.push_back(*candidate);
+    }
+    if(proposals.empty())return result;
+    const auto best=std::max_element(proposals.begin(),proposals.end(),[](auto& a,auto& b){return a.support<b.support;});
+    for(const auto& p:proposals)
+        if(p.support>.70*best->support && ::cv::norm(p.point-best->point)>radius){result.ambiguous=true;return result;}
+    result.observation=*best;
+    return result;
+}
 
 void ShapePhaseBackground::remember(const ::cv::Mat& gray,const ::cv::Mat& blocked,double time){
     references_.push_back({++sequence_,time,gray.clone(),blocked.clone(),signature(gray)});
     while(!references_.empty() && time-references_.front().at>12)references_.pop_front();
-    // A capacity limit must not collapse a twelve-second history into a short high-rate FIFO.
-    // Remove the middle of the densest time triplet; retain original endpoints without synthesis.
-    while(references_.size()>96){
-        size_t remove=1;double span=std::numeric_limits<double>::infinity();
-        for(size_t i=1;i+1<references_.size();++i){const double gap=references_[i+1].at-references_[i-1].at;
-            if(gap<span){span=gap;remove=i;}}
-        references_.erase(references_.begin()+remove);
-    }
+    limitHistory(references_);
     std::set<int> live;for(const auto& reference:references_)live.insert(reference.id);
     std::erase_if(pairs_,[&](const auto& pair){return !live.contains(pair.a) || !live.contains(pair.b);});
 }
@@ -268,7 +384,17 @@ void ShapePhaseBackground::setTemplate(const ::cv::Mat& source){
         ::cv::Mat rotated,inside;
         ::cv::warpAffine(model,rotated,::cv::getRotationMatrix2D({float(small/2),float(small/2)},angle,1),model.size(),::cv::INTER_NEAREST);
         rotated.convertTo(inside,CV_32F);
-        kernels_.push_back({inside,::cv::sum(inside)[0]});
+        auto& kernel=kernels_.emplace_back(Kernel{inside,::cv::sum(inside)[0],{}});
+        // 每行可能有多段，不能把星形的凹口填成实体。
+        for(int y=0;y<inside.rows;++y){
+            const auto* row=inside.ptr<float>(y);
+            for(int x=0;x<inside.cols;){
+                if(!row[x]){++x;continue;}
+                const int start=x;
+                while(x<inside.cols && row[x])++x;
+                kernel.runs.push_back({y,start,x});
+            }
+        }
     }
 }
 
@@ -404,24 +530,33 @@ WhiteAssessment WhiteShape::observe(const ::cv::Mat& white,const ::cv::Mat& igno
     return assessment;
 }
 
-std::optional<PhaseResidual> ShapePhaseBackground::observe(const ::cv::Mat& gray,const ::cv::Mat& ignored,double time,const std::function<void()>& check){
+std::optional<PhaseResidual> ShapePhaseBackground::observe(const ::cv::Mat& gray,const ::cv::Mat& ignored,double time,
+        const std::function<void()>& check,std::optional<PhaseReach> reach){
     if(references_.size()<3)return {};
+    const bool local=reach.has_value() && !kernels_.empty();
     const auto key=signature(gray);std::vector<size_t> nearest;
     // Filter reference age before selecting nearest matches; recent frames must not consume both slots.
-    for(size_t i=0;i<references_.size();++i)if(time-references_[i].at>.9)nearest.push_back(i);
-    std::stable_sort(nearest.begin(),nearest.end(),[&](auto a,auto b){return distance(references_[a].key,key)<distance(references_[b].key,key);});
+    std::vector<double> errors(references_.size());
+    for(size_t i=0;i<references_.size();++i)if(time-references_[i].at>.9){
+        nearest.push_back(i);errors[i]=distance(references_[i].key,key);
+    }
+    std::stable_sort(nearest.begin(),nearest.end(),[&](auto a,auto b){return errors[a]<errors[b];});
     std::set<size_t> selected;
     for(size_t n=0;n<std::min<size_t>(2,nearest.size());++n)for(const auto j:{int(nearest[n])-1,int(nearest[n])})
         if(j>=0 && j+1<int(references_.size()) && time-references_[j+1].at>.9)selected.insert(size_t(j));
     ::cv::Mat current;::cv::GaussianBlur(gray,current,{3,3},.6);current.convertTo(current,CV_32F);
-    const auto sampledCurrent=stride(current,4),sampledIgnored=stride(ignored,4);
+    const int spacing=local?8:4;
+    const auto sampledCurrent=stride(current,spacing),sampledIgnored=stride(ignored,spacing);
     struct Evaluation {PhaseResidual residual;::cv::Mat expected;};
     std::optional<Evaluation> best;
     for(const auto index:selected){
         check();const auto& a=references_[index];const auto& b=references_[index+1];
-        auto found=std::find_if(pairs_.begin(),pairs_.end(),[&](const auto& p){return p.a==a.id && p.b==b.id;});
+        auto found=std::find_if(pairs_.begin(),pairs_.end(),[&](const auto& p){return p.a==a.id && p.b==b.id && p.local==local;});
         if(found==pairs_.end()){
-            Pair pair{a.id,b.id};flow_->calc(a.image,b.image,pair.forward);check();flow_->calc(b.image,a.image,pair.backward);
+            // 粗光流只用于提出背景相位，最终残差仍须由全尺寸原像素独立核验。
+            if(local && !coarseFlow_)coarseFlow_=::cv::DISOpticalFlow::create(::cv::DISOpticalFlow::PRESET_ULTRAFAST);
+            auto& flow=local?coarseFlow_:flow_;
+            Pair pair{a.id,b.id,local};flow->calc(a.image,b.image,pair.forward);check();flow->calc(b.image,a.image,pair.backward);
             pairs_.push_back(std::move(pair));if(pairs_.size()>8)pairs_.pop_front();found=std::prev(pairs_.end());
         }
         const auto forward=found->forward,backward=found->backward;
@@ -429,7 +564,7 @@ std::optional<PhaseResidual> ShapePhaseBackground::observe(const ::cv::Mat& gray
         ::cv::GaussianBlur(b.image,blurredB,{3,3},.6);blurredB.convertTo(blurredB,CV_32F);
         // Use uniformly sampled pixels for phase search and original full frames for the final residual.
         const auto evaluate=[&](int step,bool sampled)->std::optional<Evaluation>{
-            const int strideBy=sampled?4:1;const ::cv::Size size((gray.cols+strideBy-1)/strideBy,(gray.rows+strideBy-1)/strideBy);
+            const int strideBy=sampled?spacing:1;const ::cv::Size size((gray.cols+strideBy-1)/strideBy,(gray.rows+strideBy-1)/strideBy);
             const float fraction=step/40.f;::cv::Mat ax(size,CV_32F),ay(size,CV_32F),bx(size,CV_32F),by(size,CV_32F),valid(size,CV_8U);
             for(int y=0;y<size.height;++y)for(int x=0;x<size.width;++x){const int sx=x*strideBy,sy=y*strideBy;
                 const auto f=forward.at<::cv::Point2f>(sy,sx),r=backward.at<::cv::Point2f>(sy,sx);
@@ -459,19 +594,22 @@ std::optional<PhaseResidual> ShapePhaseBackground::observe(const ::cv::Mat& gray
     if(!best || best->residual.noise>10)return {};
     auto& residual=best->residual;
     ::cv::max(residual.signal-residual.noise*2.2-2,0,residual.signal);residual.signal.setTo(0,residual.visible==0);
-    refineRefraction(gray,best->expected,residual,check);return std::move(residual);
+    residual.local=local;
+    if(local)refineReachable(gray,best->expected,residual,*reach,kernels_.front().inside.cols,check);
+    else refineRefraction(gray,best->expected,residual,check);
+    return std::move(residual);
 }
 
 std::optional<PhaseObservation> ShapePhaseBackground::fit(const PhaseResidual& input,const ::cv::Mat& ignored,double radius,
         ::cv::Point2f prediction,::cv::Point2f anchor,double age,const std::function<void()>& check)const{
     bool ambiguous=false;
     if(!input.refinedSignal.empty()){
-        const auto refined=fitSignal(input.refinedSignal,input.refinedVisible,ignored,radius,prediction,anchor,age,ambiguous,check);
+        const auto refined=fitSignal(input.refinedSignal,input.refinedVisible,ignored,radius,prediction,anchor,age,ambiguous,check,input.local);
         // Distinct, qualified entities are ambiguous; do not fall back to a grayscale candidate.
         if(ambiguous)return {};
         if(refined)return refined;
     }
-    const auto raw=fitSignal(input.signal,input.visible,ignored,radius,prediction,anchor,age,ambiguous,check);
+    const auto raw=fitSignal(input.signal,input.visible,ignored,radius,prediction,anchor,age,ambiguous,check,input.local);
     if(!raw || input.warpKnown.empty())return raw;
     // Unknown registration cannot disprove a candidate; known registration uses the same support requirements.
     ::cv::Mat available,ni,known;const ::cv::Mat measured=input.warpKnown&(ignored==0);
@@ -487,7 +625,7 @@ std::optional<PhaseObservation> ShapePhaseBackground::fit(const PhaseResidual& i
 
 std::optional<PhaseObservation> ShapePhaseBackground::fitSignal(const ::cv::Mat& signal,const ::cv::Mat& visible,
         const ::cv::Mat& ignored,double radius,::cv::Point2f prediction,::cv::Point2f anchor,double age,
-        bool& ambiguous,const std::function<void()>& check)const{
+        bool& ambiguous,const std::function<void()>& check,bool local)const{
     ambiguous=false;
     if(kernels_.empty())return {};
     const ::cv::Size size((signal.cols+1)/2,(signal.rows+1)/2);
@@ -500,10 +638,43 @@ std::optional<PhaseObservation> ShapePhaseBackground::fitSignal(const ::cv::Mat&
     ::cv::Mat supported=::cv::Mat::zeros(size,CV_8U);
     ::cv::Mat total,known;::cv::boxFilter(values,total,-1,kernels_.front().inside.size(),{-1,-1},false,::cv::BORDER_CONSTANT);
     ::cv::boxFilter(available,known,-1,kernels_.front().inside.size(),{-1,-1},false,::cv::BORDER_CONSTANT);
+    const double reach=radius*.6+signal.cols*.3*std::max(0.,age),variance=2*std::pow(std::max(radius,reach*.7),2);
+    ::cv::Rect search({},size);
+    ::cv::Mat prefix;
+    if(local){
+        // 可达边界外的一圈邻点仍参与峰值判定，避免在截断处制造峰值。
+        const int half=int(std::min<double>(std::max(size.width,size.height),std::ceil(reach/2)))+2;
+        const ::cv::Point mid(int(anchor.x/2),int(anchor.y/2));
+        search&=::cv::Rect(mid.x-half,mid.y-half,2*half+1,2*half+1);
+        if(search.empty())return {};
+        const int pad=kernels_.front().inside.cols/2;
+        // 已知面积与实际残差分别累加，边界外两者都为零。
+        prefix=::cv::Mat::zeros(size.height+2*pad,size.width+2*pad+1,CV_32FC2);
+        for(int y=0;y<size.height;++y){
+            auto* row=prefix.ptr<::cv::Vec2f>(y+pad);
+            const auto *a=available.ptr<float>(y),*v=values.ptr<float>(y);
+            for(int x=0;x<size.width;++x)row[pad+x+1]=row[pad+x]+::cv::Vec2f(a[x],v[x]);
+            std::fill_n(row+pad+size.width+1,pad,row[pad+size.width]);
+        }
+    }
     for(size_t i=0;i<kernels_.size();++i){check();const auto& k=kernels_[i];::cv::Mat ni,positive;
-        ::cv::filter2D(available,ni,-1,k.inside,{-1,-1},0,::cv::BORDER_CONSTANT);
-        ::cv::filter2D(values,positive,-1,k.inside,{-1,-1},0,::cv::BORDER_CONSTANT);
-        for(int y=0;y<size.height;++y)for(int x=0;x<size.width;++x){const float n=ni.at<float>(y,x),p=positive.at<float>(y,x);
+        if(local){
+            ::cv::Mat sums=::cv::Mat::zeros(search.size(),CV_32FC2);
+            for(int y=0;y<search.height;++y){
+                auto* out=sums.ptr<::cv::Vec2f>(y);
+                for(const auto& run:k.runs){
+                    const auto* row=prefix.ptr<::cv::Vec2f>(search.y+y+run.y)+search.x;
+                    for(int x=0;x<search.width;++x)out[x]+=row[x+run.end]-row[x+run.begin];
+                }
+            }
+            ::cv::extractChannel(sums,ni,0);
+            ::cv::extractChannel(sums,positive,1);
+        }else{
+            ::cv::filter2D(available,ni,-1,k.inside,{-1,-1},0,::cv::BORDER_CONSTANT);
+            ::cv::filter2D(values,positive,-1,k.inside,{-1,-1},0,::cv::BORDER_CONSTANT);
+        }
+        for(int y=search.y;y<search.br().y;++y)for(int x=search.x;x<search.br().x;++x){
+            const float n=ni.at<float>(y-search.y,x-search.x),p=positive.at<float>(y-search.y,x-search.x);
             if(n<k.ni*.25 || known.at<float>(y,x)<k.inside.total()*.4)continue;
             // Visible-region Dice penalizes unexplained foreground and missing support inside the template.
             const float score=2*p/std::max(n+total.at<float>(y,x),1.f);
@@ -511,7 +682,6 @@ std::optional<PhaseObservation> ShapePhaseBackground::fitSignal(const ::cv::Mat&
     }
     // Known low-support neighbors still define the score envelope; deleting them would create false peaks.
     ::cv::Mat maxima;::cv::dilate(best,maxima,::cv::Mat::ones(3,3,CV_8U));
-    const double reach=radius*.6+signal.cols*.3*std::max(0.,age),variance=2*std::pow(std::max(radius,reach*.7),2);
     double maximum=0;::cv::Point selected;
     for(int y=0;y<size.height;++y)for(int x=0;x<size.width;++x){const float score=best.at<float>(y,x);const ::cv::Point2f point(float(x*2),float(y*2));
         if(!supported.at<uchar>(y,x) || score<=.45 || score<maxima.at<float>(y,x) || (point-anchor).dot(point-anchor)>reach*reach)continue;

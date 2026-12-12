@@ -45,7 +45,9 @@ private:
 struct PhaseResidual {
     ::cv::Mat signal,visible;double noise=0;
     ::cv::Mat refinedSignal,refinedVisible,warpKnown;
+    bool local=false;
 };
+struct PhaseReach { ::cv::Point2f anchor;double radius,age; };
 struct PhaseObservation {::cv::Point2f point;double support=0,angle=0;};
 struct WhiteObservation {::cv::Point2f point;::cv::Mat footprint;double angle=0,score=0;};
 struct WhiteAssessment {std::optional<WhiteObservation> observation;bool ambiguous=false;};
@@ -77,16 +79,28 @@ public:
     ::cv::Mat entityFootprint(::cv::Point2f point,double angle,::cv::Size size)const;
     void remember(const ::cv::Mat& gray,const ::cv::Mat& blocked,double time);
     std::optional<PhaseResidual> observe(const ::cv::Mat& gray,const ::cv::Mat& ignored,double time,
-        const std::function<void()>& checkpoint);
+        const std::function<void()>& checkpoint,std::optional<PhaseReach> reach={});
     std::optional<PhaseObservation> fit(const PhaseResidual&,const ::cv::Mat& ignored,double radius,
+        ::cv::Point2f prediction,::cv::Point2f anchor,double age,const std::function<void()>& checkpoint)const;
+    // 分开记录无参考、已匹配但证据不足、出现强竞争、唯一候选。
+    struct Match { bool matched=false,ambiguous=false; std::optional<PhaseObservation> observation; };
+    void rememberMeasured(const ::cv::Mat& gray,const ::cv::Mat& blocked,double time);
+    Match matchMeasured(const ::cv::Mat& gray,const ::cv::Mat& ignored,double time,double radius,
         ::cv::Point2f prediction,::cv::Point2f anchor,double age,const std::function<void()>& checkpoint)const;
 private:
     std::optional<PhaseObservation> fitSignal(const ::cv::Mat& signal,const ::cv::Mat& visible,
         const ::cv::Mat& ignored,double radius,::cv::Point2f prediction,::cv::Point2f anchor,double age,
-        bool& ambiguous,const std::function<void()>& checkpoint)const;
+        bool& ambiguous,const std::function<void()>& checkpoint,bool local=false)const;
+    struct Sample {
+        double at;
+        ::cv::Mat gray,valid,thumbnail,known;
+        double difference(const ::cv::Mat& current,const ::cv::Mat& usable)const;
+    };
+    std::deque<Sample> samples_;
     struct Reference {int id;double at;::cv::Mat image,blocked,key;};
-    struct Pair {int a,b;::cv::Mat forward,backward;};
-    struct Kernel {::cv::Mat inside;double ni;};
+    struct Pair {int a,b;bool local;::cv::Mat forward,backward;};
+    struct Run {int y,begin,end;};
+    struct Kernel {::cv::Mat inside;double ni;std::vector<Run> runs;};
     std::deque<Reference> references_;
     std::deque<Pair> pairs_;
     std::vector<Kernel> kernels_;
@@ -94,5 +108,6 @@ private:
     bool completeGeometryAcquired_=false;
     int sequence_=0;
     ::cv::Ptr<::cv::DISOpticalFlow> flow_=::cv::DISOpticalFlow::create(::cv::DISOpticalFlow::PRESET_MEDIUM);
+    ::cv::Ptr<::cv::DISOpticalFlow> coarseFlow_;
 };
 } // namespace shapetrail::detail
